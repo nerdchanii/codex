@@ -586,6 +586,82 @@ async fn refresh_available_models_uses_cached_remote_only_catalog_for_chatgpt_au
 }
 
 #[tokio::test]
+async fn cache_isolated_by_originator_across_manager_restarts() {
+    const DESKTOP_ORIGINATOR: &str = "Codex Desktop";
+    const CHROME_ORIGINATOR: &str = "codex-chrome-extension-sidepanel";
+
+    let desktop_models = vec![remote_model(
+        "desktop-model",
+        "Desktop",
+        /*priority*/ 0,
+    )];
+    let chrome_models = vec![remote_model("chrome-model", "Chrome", /*priority*/ 0)];
+    let codex_home = tempdir().expect("temp dir");
+
+    let desktop_endpoint = TestModelsEndpoint::new(vec![desktop_models.clone()]);
+    let desktop_manager =
+        openai_manager_for_tests(codex_home.path().to_path_buf(), desktop_endpoint.clone());
+    desktop_manager
+        .refresh_available_models_for_originator(
+            RefreshStrategy::Online,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+            DESKTOP_ORIGINATOR,
+        )
+        .await
+        .expect("desktop refresh succeeds");
+
+    let chrome_endpoint = TestModelsEndpoint::new(vec![chrome_models.clone()]);
+    let chrome_manager =
+        openai_manager_for_tests(codex_home.path().to_path_buf(), chrome_endpoint.clone());
+    chrome_manager
+        .refresh_available_models_for_originator(
+            RefreshStrategy::Online,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+            CHROME_ORIGINATOR,
+        )
+        .await
+        .expect("chrome refresh succeeds");
+
+    assert_ne!(
+        crate::cache::models_cache_path(codex_home.path(), DESKTOP_ORIGINATOR),
+        crate::cache::models_cache_path(codex_home.path(), CHROME_ORIGINATOR)
+    );
+
+    let restarted_desktop_endpoint = TestModelsEndpoint::new(Vec::new());
+    let restarted_desktop = openai_manager_for_tests(
+        codex_home.path().to_path_buf(),
+        restarted_desktop_endpoint.clone(),
+    );
+    restarted_desktop
+        .refresh_available_models_for_originator(
+            RefreshStrategy::Offline,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+            DESKTOP_ORIGINATOR,
+        )
+        .await
+        .expect("desktop offline load succeeds");
+
+    let restarted_chrome_endpoint = TestModelsEndpoint::new(Vec::new());
+    let restarted_chrome = openai_manager_for_tests(
+        codex_home.path().to_path_buf(),
+        restarted_chrome_endpoint.clone(),
+    );
+    restarted_chrome
+        .refresh_available_models_for_originator(
+            RefreshStrategy::Offline,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+            CHROME_ORIGINATOR,
+        )
+        .await
+        .expect("chrome offline load succeeds");
+
+    assert_eq!(restarted_desktop.get_remote_models().await, desktop_models);
+    assert_eq!(restarted_chrome.get_remote_models().await, chrome_models);
+    assert_eq!(restarted_desktop_endpoint.fetch_count(), 0);
+    assert_eq!(restarted_chrome_endpoint.fetch_count(), 0);
+}
+
+#[tokio::test]
 async fn get_model_info_uses_fallback_for_bundled_models_when_chatgpt_remote_is_authoritative() {
     let remote_models = vec![remote_model(
         "chatgpt-authoritative-model-info",
@@ -751,9 +827,12 @@ async fn refresh_available_models_refetches_when_cache_stale() {
         .cache_manager
         .as_ref()
         .expect("cached model manager")
-        .manipulate_cache_for_test(|fetched_at| {
-            *fetched_at = Utc::now() - chrono::Duration::hours(1);
-        })
+        .manipulate_cache_for_test(
+            &codex_login::default_client::originator().value,
+            |fetched_at| {
+                *fetched_at = Utc::now() - chrono::Duration::hours(1);
+            },
+        )
         .await
         .expect("cache manipulation succeeds");
 
@@ -792,7 +871,7 @@ async fn refresh_available_models_refetches_when_version_mismatch() {
         .cache_manager
         .as_ref()
         .expect("cached model manager")
-        .mutate_cache_for_test(|cache| {
+        .mutate_cache_for_test(&codex_login::default_client::originator().value, |cache| {
             let client_version = crate::client_version_to_whole();
             cache.client_version = Some(format!("{client_version}-mismatch"));
         })

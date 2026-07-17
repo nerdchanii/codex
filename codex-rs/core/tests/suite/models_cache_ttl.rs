@@ -7,8 +7,10 @@ use chrono::DateTime;
 use chrono::TimeZone;
 use chrono::Utc;
 use codex_login::CodexAuth;
+use codex_login::default_client::originator;
 use codex_models_manager::client_version_to_whole;
 use codex_models_manager::manager::RefreshStrategy;
+use codex_models_manager::test_support::models_cache_path_for_tests;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ConfigShellToolType;
@@ -37,7 +39,6 @@ use serde::Serialize;
 use wiremock::MockServer;
 
 const ETAG: &str = "\"models-etag-ttl\"";
-const CACHE_FILE: &str = "models_cache.json";
 const REMOTE_MODEL: &str = "codex-test-ttl";
 const VERSIONED_MODEL: &str = "codex-test-versioned";
 const MISSING_VERSION_MODEL: &str = "codex-test-missing-version";
@@ -77,7 +78,8 @@ async fn renews_cache_ttl_on_matching_models_etag() -> Result<()> {
         )
         .await;
 
-    let cache_path = config.codex_home.join(CACHE_FILE);
+    let cache_originator = originator().value;
+    let cache_path = models_cache_path_for_tests(&config.codex_home, &cache_originator);
     let stale_time = Utc.timestamp_opt(0, 0).single().expect("valid epoch");
     rewrite_cache_timestamp(&cache_path, stale_time).await?;
 
@@ -168,13 +170,15 @@ async fn uses_cache_when_version_matches() -> Result<()> {
     let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
     builder = builder
         .with_pre_build_hook(move |home| {
+            let cache_originator = originator().value;
             let cache = ModelsCache {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: Some(client_version_to_whole()),
+                originator: Some(cache_originator.clone()),
                 models: vec![cached_model],
             };
-            let cache_path = home.join(CACHE_FILE);
+            let cache_path = models_cache_path_for_tests(home, &cache_originator);
             write_cache_sync(&cache_path, &cache).expect("write cache");
         })
         .with_config(|config| {
@@ -218,13 +222,15 @@ async fn refreshes_when_cache_version_missing() -> Result<()> {
     let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
     builder = builder
         .with_pre_build_hook(move |home| {
+            let cache_originator = originator().value;
             let cache = ModelsCache {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: None,
+                originator: Some(cache_originator.clone()),
                 models: vec![cached_model],
             };
-            let cache_path = home.join(CACHE_FILE);
+            let cache_path = models_cache_path_for_tests(home, &cache_originator);
             write_cache_sync(&cache_path, &cache).expect("write cache");
         })
         .with_config(|config| {
@@ -268,14 +274,16 @@ async fn refreshes_when_cache_version_differs() -> Result<()> {
     let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
     builder = builder
         .with_pre_build_hook(move |home| {
+            let cache_originator = originator().value;
             let client_version = client_version_to_whole();
             let cache = ModelsCache {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: Some(format!("{client_version}-diff")),
+                originator: Some(cache_originator.clone()),
                 models: vec![cached_model],
             };
-            let cache_path = home.join(CACHE_FILE);
+            let cache_path = models_cache_path_for_tests(home, &cache_originator);
             write_cache_sync(&cache_path, &cache).expect("write cache");
         })
         .with_config(|config| {
@@ -326,6 +334,9 @@ async fn write_cache(path: &Path, cache: &ModelsCache) -> Result<()> {
 }
 
 fn write_cache_sync(path: &Path, cache: &ModelsCache) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let contents = serde_json::to_vec_pretty(cache)?;
     std::fs::write(path, contents)?;
     Ok(())
@@ -338,6 +349,8 @@ struct ModelsCache {
     etag: Option<String>,
     #[serde(default)]
     client_version: Option<String>,
+    #[serde(default)]
+    originator: Option<String>,
     models: Vec<ModelInfo>,
 }
 

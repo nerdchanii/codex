@@ -4,6 +4,7 @@ use crate::config::ModelsManagerConfig;
 use crate::model_info;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
+use codex_login::default_client::originator;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::error::Result as CoreResult;
@@ -23,7 +24,6 @@ use tracing::Instrument as _;
 use tracing::error;
 use tracing::info;
 
-const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
@@ -234,9 +234,8 @@ impl OpenAiModelsManager {
         endpoint_client: Arc<dyn ModelsEndpointClient>,
         auth_manager: Option<Arc<AuthManager>>,
     ) -> Self {
-        let cache_path = codex_home.join(MODEL_CACHE_FILE);
         Self::new_with_cache_manager(
-            Some(ModelsCacheManager::new(cache_path, DEFAULT_MODEL_CACHE_TTL)),
+            Some(ModelsCacheManager::new(codex_home, DEFAULT_MODEL_CACHE_TTL)),
             endpoint_client,
             auth_manager,
         )
@@ -336,10 +335,11 @@ impl OpenAiModelsManager {
     }
 
     async fn refresh_if_new_etag(&self, etag: String, http_client_factory: HttpClientFactory) {
+        let originator = originator().value;
         let current_etag = self.get_etag().await;
         if current_etag.clone().is_some() && current_etag.as_deref() == Some(etag.as_str()) {
             if let Some(cache_manager) = self.cache_manager.as_ref()
-                && let Err(err) = cache_manager.renew_cache_ttl().await
+                && let Err(err) = cache_manager.renew_cache_ttl(&originator).await
             {
                 error!("failed to renew cache TTL: {err}");
             }
@@ -359,12 +359,27 @@ impl OpenAiModelsManager {
         refresh_strategy: RefreshStrategy,
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<()> {
+        let originator = originator().value;
+        self.refresh_available_models_for_originator(
+            refresh_strategy,
+            http_client_factory,
+            &originator,
+        )
+        .await
+    }
+
+    async fn refresh_available_models_for_originator(
+        &self,
+        refresh_strategy: RefreshStrategy,
+        http_client_factory: &HttpClientFactory,
+        originator: &str,
+    ) -> CoreResult<()> {
         if !self.should_refresh_models().await {
             if matches!(
                 refresh_strategy,
                 RefreshStrategy::Offline | RefreshStrategy::OnlineIfUncached
             ) {
-                self.try_load_cache().await;
+                self.try_load_cache(originator).await;
             }
             return Ok(());
         }
@@ -372,21 +387,23 @@ impl OpenAiModelsManager {
         match refresh_strategy {
             RefreshStrategy::Offline => {
                 // Only try to load from cache, never fetch
-                self.try_load_cache().await;
+                self.try_load_cache(originator).await;
                 Ok(())
             }
             RefreshStrategy::OnlineIfUncached => {
                 // Try cache first, fall back to online if unavailable
-                if self.try_load_cache().await {
+                if self.try_load_cache(originator).await {
                     info!("models cache: using cached models for OnlineIfUncached");
                     return Ok(());
                 }
                 info!("models cache: cache miss, fetching remote models");
-                self.fetch_and_update_models(http_client_factory).await
+                self.fetch_and_update_models(http_client_factory, originator)
+                    .await
             }
             RefreshStrategy::Online => {
                 // Always fetch from network
-                self.fetch_and_update_models(http_client_factory).await
+                self.fetch_and_update_models(http_client_factory, originator)
+                    .await
             }
         }
     }
@@ -394,6 +411,7 @@ impl OpenAiModelsManager {
     async fn fetch_and_update_models(
         &self,
         http_client_factory: &HttpClientFactory,
+        originator: &str,
     ) -> CoreResult<()> {
         let client_version = crate::client_version_to_whole();
         let (models, etag) = self
@@ -404,7 +422,7 @@ impl OpenAiModelsManager {
         *self.etag.write().await = etag.clone();
         if let Some(cache_manager) = self.cache_manager.as_ref() {
             cache_manager
-                .persist_cache(&models, etag, client_version)
+                .persist_cache(&models, etag, client_version, originator.to_string())
                 .await;
         }
         Ok(())
@@ -451,7 +469,7 @@ impl OpenAiModelsManager {
     }
 
     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
-    async fn try_load_cache(&self) -> bool {
+    async fn try_load_cache(&self, originator: &str) -> bool {
         let Some(cache_manager) = self.cache_manager.as_ref() else {
             return false;
         };
@@ -460,8 +478,8 @@ impl OpenAiModelsManager {
         let client_version = crate::client_version_to_whole();
         info!(client_version, "models cache: evaluating cache eligibility");
         // TODO(celia-oai): Include provider identity in cache eligibility so switching
-        // providers does not reuse a fresh models_cache.json entry from another provider.
-        let cache = match cache_manager.load_fresh(&client_version).await {
+        // providers does not reuse a fresh originator-scoped entry from another provider.
+        let cache = match cache_manager.load_fresh(&client_version, originator).await {
             Some(cache) => cache,
             None => {
                 info!("models cache: no usable cache entry");

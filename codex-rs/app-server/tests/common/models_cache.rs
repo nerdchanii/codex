@@ -2,6 +2,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use codex_core::test_support::all_model_presets;
 use codex_models_manager::client_version_to_whole;
+use codex_models_manager::test_support::models_cache_path_for_tests;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::ModelInfo;
@@ -11,6 +12,8 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::default_input_modalities;
 use serde_json::json;
 use std::path::Path;
+
+use crate::DEFAULT_CLIENT_NAME;
 
 /// Convert a ModelPreset to ModelInfo for cache storage.
 fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
@@ -92,7 +95,10 @@ pub fn write_models_cache_with_models(
     codex_home: &Path,
     models: Vec<ModelInfo>,
 ) -> std::io::Result<()> {
-    let cache_path = codex_home.join("models_cache.json");
+    let cache_path = models_cache_path_for_tests(codex_home, DEFAULT_CLIENT_NAME);
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     // DateTime<Utc> serializes to RFC3339 format by default with serde
     let fetched_at: DateTime<Utc> = Utc::now();
     let client_version = client_version_to_whole();
@@ -100,6 +106,7 @@ pub fn write_models_cache_with_models(
         "fetched_at": fetched_at,
         "etag": null,
         "client_version": client_version,
+        "originator": DEFAULT_CLIENT_NAME,
         "models": models
     });
     std::fs::write(cache_path, serde_json::to_string_pretty(&cache)?)
